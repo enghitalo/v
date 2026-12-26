@@ -9951,16 +9951,70 @@ fn (t &Transformer) generic_arg_for_decl_module(arg_id u32, module_name string) 
 	return normalized_id
 }
 
-fn (t &Transformer) inherited_generic_arg_for_decl_module(arg_id u32, module_name string, outer_args_ids []u32) u32 {
+// inherited_generic_arg_for_decl_module gives a nested call the spelling that the enclosing
+// instance has for the same type. `is_written` says that the call itself spells `arg_id`, by a
+// literal or an explicit list. An alias is then another type argument: `kind(1)` asks for
+// `kind[int]` in an instance for `type Id = int`. The type inferred from another expression can
+// have lost the alias, as in `kind(items.first())`, and still inherits it.
+fn (t &Transformer) inherited_generic_arg_for_decl_module(arg_id u32, module_name string, outer_args_ids []u32, is_written bool) u32 {
 	clean := t.trimmed_type_id(arg_id)
 	normalized := t.normalize_type_in_module(clean, module_name)
 	for outer_arg in outer_args_ids {
 		outer_clean := t.trimmed_type_id(outer_arg)
-		if outer_clean == clean || t.normalize_type_in_module(outer_clean, module_name) == normalized {
+		if outer_clean == clean { return outer_arg }
+		if t.normalize_type_in_module(outer_clean, module_name) != normalized { continue }
+		if !is_written || (!t.generic_type_text_contains_alias(outer_clean, module_name)
+			&& !t.generic_type_text_contains_alias(clean, module_name)) {
 			return outer_arg
 		}
 	}
-	return t.generic_arg_for_decl_module(arg_id, module_name)
+	return clean
+}
+
+// call_writes_generic_arg reports whether the only arguments of a call that can give the type
+// parameter `name` its type are literals and casts to a builtin type.
+fn (t &Transformer) call_writes_generic_arg(node Node, decl GenericFnDecl, name string, is_receiver bool) bool {
+	mut param_idx := 0
+	mut is_written := false
+	for i in 0 .. decl.node.children_count {
+		param := t.a.child_node(&decl.node, i)
+		if param.kind != .param { continue }
+		mut arg_idx := param_idx
+		param_idx++
+		if !generic_id_contains_param(param.typ, [name]) { continue }
+		for {
+			arg_id := t.generic_call_arg_id_for_param(node, arg_idx, is_receiver) or { break }
+			if !t.expr_writes_builtin_type(arg_id) { return false }
+			is_written = true
+			if !generic_param_text_is_variadic(param.typ) { break }
+			arg_idx++
+		}
+	}
+	return is_written
+}
+
+fn (t &Transformer) expr_writes_builtin_type(id NodeId) bool {
+	if !t.valid_node_id(id) { return false }
+	node := t.a.node(id)
+	match node.kind {
+		.int_literal, .float_literal, .bool_literal, .char_literal, .string_literal,
+		.string_interp {
+			return true
+		}
+		.cast_expr {
+			return node.value_text() in primitive_cast_type_names
+		}
+		.paren, .prefix, .infix, .array_literal {
+			if node.kind == .prefix && node.op !in [.minus, .not, .bit_not] { return false }
+			for i in 0 .. node.children_count {
+				if !t.expr_writes_builtin_type(t.child(node, i)) { return false }
+			}
+			return node.children_count > 0
+		}
+		else {
+			return false
+		}
+	}
 }
 
 fn (mut t Transformer) invalidate_generic_type_name_indexes() {
@@ -11605,7 +11659,7 @@ fn (mut t Transformer) generic_clone_call_type_args(node Node, decl GenericFnDec
 					if t.generic_arg_is_unresolved(arg_source_id) {
 						return []u32{}
 					}
-					call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, args_ids)
+					call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, args_ids, arg_source_id == source_id)
 				}
 				return call_args
 			}
@@ -11675,7 +11729,8 @@ fn (mut t Transformer) generic_clone_call_type_args(node Node, decl GenericFnDec
 		if t.generic_arg_is_unresolved(arg_source_id) {
 			return []u32{}
 		}
-		call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, args_ids)
+		call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, args_ids,
+			t.call_writes_generic_arg(node, decl, name, is_receiver))
 	}
 	return call_args.clone()
 }
@@ -13257,7 +13312,8 @@ fn (mut t Transformer) retarget_cloned_generic_call(node Node, mut children []No
 					args_ids[idx]
 				}
 
-				call_args << t.inherited_generic_arg_for_decl_module(arg_source_id_2, decl.module, args_ids)
+				call_args << t.inherited_generic_arg_for_decl_module(arg_source_id_2, decl.module, args_ids,
+					t.call_writes_generic_arg(node, decl, name, is_receiver))
 			}
 		}
 	}
@@ -13425,7 +13481,7 @@ fn (mut t Transformer) retarget_cloned_implicit_generic_call(clone_id NodeId, so
 		mut concrete_explicit := []u32{cap: explicit.len}
 		for arg in explicit {
 			substituted := t.resolve_substituted_type_text(t.subst_type(arg, active_args_ids))
-			concrete_explicit << t.inherited_generic_arg_for_decl_module(substituted, decl.module, active_args_ids)
+			concrete_explicit << t.inherited_generic_arg_for_decl_module(substituted, decl.module, active_args_ids, substituted == arg)
 		}
 		call_args = (t.infer_generic_call_args_with_explicit(decl, clone_id, clone, t.cur_module, concrete_explicit) or { return }).clone()
 	} else {
@@ -13522,7 +13578,8 @@ fn (mut t Transformer) retarget_cloned_implicit_generic_call(clone_id NodeId, so
 			for name in param_names {
 				arg_source_id := inferred[name] or { return }
 
-				call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, active_args_ids)
+				call_args << t.inherited_generic_arg_for_decl_module(arg_source_id, decl.module, active_args_ids,
+					t.call_writes_generic_arg(source, decl, name, is_receiver))
 			}
 		}
 	}
