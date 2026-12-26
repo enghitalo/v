@@ -15481,6 +15481,11 @@ fn (mut t Transformer) validate_specialized_call_result(id NodeId, actual_type_i
 	if t.resolved_receiver_arg_compatible(id, actual_type_id, expected_type_source_id) {
 		return true
 	}
+	// `f32(s.f64())` converts the number that the call returns.
+	if t.float_cast_call_node == int(id) && is_float_type(expected_type_source_id) {
+		actual := t.normalize_type_alias(actual_type_id)
+		if is_float_type(actual) || t.is_integer_type_name(actual) { return true }
+	}
 	// Reflection permits assigning an integer decoder result to the concrete
 	// enum selected by `$for field in T.fields` under `$if field.is_enum`.
 	// Keep that exception scoped to the unrolled enum-field body; ordinary

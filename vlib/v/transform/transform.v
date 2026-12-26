@@ -351,6 +351,7 @@ mut:
 	in_const_init                       bool
 	in_return_expr                      bool
 	expected_expr_node                  int = -1
+	float_cast_call_node                int = -1 // the operand of the cast to a float that is being transformed
 	expected_expr_type                  u32
 	// The map index whose entry a `++`/`--` operand mutates (`m[k].field++`); its
 	// lookup inserts the default value for a missing key.
@@ -28678,7 +28679,10 @@ fn (mut t Transformer) transform_cast_expr(id NodeId, node Node) NodeId {
 	for i in 0 .. node.children_count {
 		child_id := t.child(node, i)
 		if is_float_type(target_type) {
+			outer_float_cast_call := t.float_cast_call_node
+			t.float_cast_call_node = int(t.fixed_array_unwrap_arg(child_id))
 			new_children << t.transform_expr_for_type(child_id, target_type)
+			t.float_cast_call_node = outer_float_cast_call
 		} else if is_builtin_pointer(target_type) {
 			new_children << t.transform_opaque_pointer_value(child_id)
 		} else {
