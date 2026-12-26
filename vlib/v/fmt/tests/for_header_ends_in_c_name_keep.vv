@@ -1,0 +1,13 @@
+#include <errno.h>
+
+fn wait() {
+	for C.errno == C.EINTR {
+	}
+	for true && C.errno == C.EINTR {
+	}
+	for i := 0; i < C.EINTR; i += C.EINTR {
+	}
+	for _ in 0 .. C.EINTR {
+	}
+	println('end')
+}

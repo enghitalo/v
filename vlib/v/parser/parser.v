@@ -224,6 +224,7 @@ mut:
 	pending_decl_attr_sources         []string
 	pending_decl_has_non_plain_attrs  bool
 	in_for_container                  bool
+	in_for_header                     bool
 	in_select_branch_condition        int
 	in_match_branch_condition         int
 	in_array_literal                  int
@@ -629,6 +630,7 @@ fn (mut p Parser) reset_file_state(path string) {
 	p.local_binding_scopes.clear()
 	p.active_lambda_param_counts.clear()
 	p.in_for_container = false
+	p.in_for_header = false
 	p.parsing_inferred_fixed_array_type = false
 	p.parsing_struct_field_type = false
 	p.parsing_c_struct_fields = false
@@ -10493,10 +10495,10 @@ fn (mut p Parser) for_stmt() flat.NodeId {
 			if p.tok == .key_in || p.tok == .comma {
 				first_expr = ident
 			} else {
-				first_expr = p.expr_with_lhs(ident, .lowest)
+				first_expr = p.for_header_expr_with_lhs(ident, .lowest)
 			}
 		} else {
-			first_expr = p.expr(.lowest)
+			first_expr = p.for_header_expr(.lowest)
 		}
 		if p.tok == .key_in {
 			return p.record_formatter_for_span(p.for_in(first_expr, true), for_start)
@@ -10530,7 +10532,7 @@ fn (mut p Parser) for_stmt() flat.NodeId {
 		cond := if p.tok == .semicolon {
 			p.add(flat.NodeKind.empty)
 		} else {
-			p.expr(.lowest)
+			p.for_header_expr(.lowest)
 		}
 		p.reject_range_condition_expr(cond)
 		if p.tok == .semicolon {
@@ -10558,7 +10560,7 @@ fn (mut p Parser) for_stmt() flat.NodeId {
 		}), for_start)
 	}
 
-	first_expr := p.expr(.lowest)
+	first_expr := p.for_header_expr(.lowest)
 
 	// for-in: `for x in expr`
 	if p.tok == .key_in {
@@ -10583,7 +10585,7 @@ fn (mut p Parser) for_stmt() flat.NodeId {
 		} else if pk != .rcbr && pk != .eof {
 			// might be C-style: `for expr; cond; post`
 			p.next() // skip ;
-			cond := p.expr(.lowest)
+			cond := p.for_header_expr(.lowest)
 			p.reject_range_condition_expr(cond)
 			if p.tok == .semicolon {
 				p.next()
@@ -10639,6 +10641,10 @@ fn (mut p Parser) for_stmt() flat.NodeId {
 		}), for_start)
 	}
 
+	// Without this, the loop would vanish from the program.
+	if !p.diagnostics.any(it.file == p.cur_file && it.severity != 'warning:') {
+		p.record_diagnostic('the `for` loop has no body', p.tok_pos)
+	}
 	return flat.empty_node
 }
 
@@ -10794,7 +10800,7 @@ fn (mut p Parser) for_c_style_multi(lhs_ids []flat.NodeId) flat.NodeId {
 	cond := if p.tok == .semicolon {
 		p.add(flat.NodeKind.empty)
 	} else {
-		p.expr(.lowest)
+		p.for_header_expr(.lowest)
 	}
 	if p.tok == .semicolon {
 		p.next()
@@ -10869,7 +10875,7 @@ fn (mut p Parser) for_c_style(lhs_expr flat.NodeId) flat.NodeId {
 		p.next()
 	}
 
-	cond := p.expr(.lowest)
+	cond := p.for_header_expr(.lowest)
 	if p.tok == .semicolon {
 		p.next()
 	}
@@ -10948,13 +10954,13 @@ fn (mut p Parser) for_in_parts(key_id flat.NodeId, val_id flat.NodeId, first_is_
 	is_inclusive := p.tok == .ellipsis
 	if p.tok == .dotdot {
 		p.next()
-		range_end = p.expr(.lowest)
+		range_end = p.for_header_expr(.lowest)
 	} else if p.tok == .ellipsis {
 		if !p.prefs.is_fmt {
 			p.record_diagnostic_span('for loop only supports exclusive (`..`) ranges, not inclusive (`...`)', p.tok_pos, p.tok_end)
 		}
 		p.next()
-		range_end = p.expr(.lowest)
+		range_end = p.for_header_expr(.lowest)
 	}
 
 	is_range := int(range_end) >= 0 || p.a.node(container).kind == .range
@@ -11085,6 +11091,24 @@ fn (mut p Parser) match_stmt(stop_at_struct_field bool) flat.NodeId {
 		})
 	}
 	return match_id
+}
+
+// for_header_expr parses an expression that the body of a `for` can follow, where the `{` of
+// `C.EINTR {` opens that body.
+fn (mut p Parser) for_header_expr(min_bp token.BindingPower) flat.NodeId {
+	was_in_for_header := p.in_for_header
+	p.in_for_header = true
+	expr := p.expr(min_bp)
+	p.in_for_header = was_in_for_header
+	return expr
+}
+
+fn (mut p Parser) for_header_expr_with_lhs(lhs flat.NodeId, min_bp token.BindingPower) flat.NodeId {
+	was_in_for_header := p.in_for_header
+	p.in_for_header = true
+	expr := p.expr_with_lhs(lhs, min_bp)
+	p.in_for_header = was_in_for_header
+	return expr
 }
 
 fn (mut p Parser) control_header_expr(min_bp token.BindingPower) flat.NodeId {
@@ -12057,7 +12081,7 @@ fn (mut p Parser) for_post_clause() flat.NodeId {
 	// clause is only wrapped after all of them are consumed, when prev_tok_end no
 	// longer reflects the individual expressions.
 	mut ends := []int{}
-	exprs << p.expr(.lowest)
+	exprs << p.for_header_expr(.lowest)
 	ends << p.prev_tok_end
 	if p.tok == .decl_assign && !p.prefs.is_fmt {
 		p.record_diagnostic_span('for loop post statement cannot be a variable declaration', p.tok_pos, p.tok_end)
@@ -12065,7 +12089,7 @@ fn (mut p Parser) for_post_clause() flat.NodeId {
 	if p.tok == .comma {
 		for p.tok == .comma {
 			p.next()
-			exprs << p.expr(.lowest)
+			exprs << p.for_header_expr(.lowest)
 			ends << p.prev_tok_end
 			if token_is_assignment(p.tok) {
 				break
@@ -12087,10 +12111,10 @@ fn (mut p Parser) for_post_multi_assign(lhs_ids []flat.NodeId) flat.NodeId {
 	op_id := int(p.tok)
 	p.next()
 	mut rhs_ids := []flat.NodeId{}
-	rhs_ids << p.expr(.lowest)
+	rhs_ids << p.for_header_expr(.lowest)
 	for p.tok == .comma {
 		p.next()
-		rhs_ids << p.expr(.lowest)
+		rhs_ids << p.for_header_expr(.lowest)
 	}
 	mut all_ids := []flat.NodeId{cap: lhs_ids.len * 2}
 	for i in 0 .. lhs_ids.len {
@@ -12121,10 +12145,10 @@ fn (mut p Parser) for_post_assign(lhs flat.NodeId) flat.NodeId {
 	op_id := int(p.tok)
 	p.next()
 	mut rhs_ids := []flat.NodeId{}
-	rhs_ids << p.expr(.lowest)
+	rhs_ids << p.for_header_expr(.lowest)
 	for p.tok == .comma {
 		p.next()
-		rhs_ids << p.expr(.lowest)
+		rhs_ids << p.for_header_expr(.lowest)
 	}
 	lhs_node := p.a.nodes[int(lhs)]
 	kind := if lhs_node.kind == .selector {
@@ -12743,6 +12767,7 @@ fn (mut p Parser) expr_with_lhs_context(first flat.NodeId, min_bp token.BindingP
 				full_name_id := p.type_expr_name(lhs)
 				full_syntax := flat.source_type_syntax(full_name_id)
 				is_c_struct := full_syntax.c_qualified()
+					&& (!p.in_for_header || p.current_lcbr_is_attached())
 					&& (!is_all_upper_ident(lhs_node.value) || p.current_lcbr_looks_struct_init())
 				// Generated modules may import types whose names start in lower case.
 				is_unknown_qualified_struct := (p.in_struct_init_value > 0 || p.is_generated)
