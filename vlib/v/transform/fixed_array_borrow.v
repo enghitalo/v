@@ -41,6 +41,9 @@ mut:
 	ids         [4096]int
 	masks       [4096]u64
 	generations [4096]u32
+	// loaded_state is the answer of loaded_pointer_uses_borrow for `param`, which is the same
+	// for each load in the function: 0 is not known, 1 borrows, 2 does not.
+	loaded_state u8
 	// record_replaced makes fixed_array_call_uses_borrow list in `replaced` every
 	// callee summary whose dependency it replaced by other dependencies (prescan
 	// helpers only; see BorrowBodyResult).
@@ -393,6 +396,7 @@ fn (mut t Transformer) begin_borrow_param_mentions(c BorrowCandidate, node &Node
 		}
 	}
 	memo.param = c.name
+	memo.loaded_state = 0
 	memo.bit = 0
 	if memo.params.len <= 64 {
 		for i, name in memo.params {
@@ -762,6 +766,171 @@ fn (t &Transformer) fixed_array_storage_arg_borrows(name string, call Node, para
 	return true
 }
 
+// fixed_array_loads_param_pointer reports whether an expression copies a pointer out of a
+// field of the parameter: `p.field`, `p.a.field` or `unsafe { p.field }`.
+fn (t &Transformer) fixed_array_loads_param_pointer(id NodeId, param string) bool {
+	mut cur := t.fixed_array_unwrap_arg(id)
+	if t.a.node(cur).kind != .selector { return false }
+	typ := t.fixed_array_borrow_type(cur) or { return false }
+	if !escape_type_is_pointer(typ) { return false }
+	for t.a.node(cur).kind == .selector && t.a.node(cur).children_count == 1 {
+		cur = t.first_child(t.a.node(cur))
+	}
+	node := t.a.node(cur)
+	return node.kind == .ident && node.value == param
+}
+
+// loaded_pointer_uses_borrow reports whether a function that loads a pointer from `param`
+// into a local still only borrows `param`. The pointer can lead back to the caller's local,
+// so the function may do no more than read numbers through the names, and write through them:
+// no call gets them, and nothing copies a pointer, a string or a struct that they reach.
+fn (t &Transformer) loaded_pointer_uses_borrow(param string) bool {
+	if isnil(t.borrow_param_mentions) { return false }
+	mut memo := t.borrow_param_mentions
+	if memo.decl < 0 || memo.param != param { return false }
+	if memo.loaded_state == 0 {
+		memo.loaded_state = if t.loaded_pointer_body_borrows(NodeId(memo.decl), param) {
+			1
+		} else {
+			2
+		}
+	}
+	return memo.loaded_state == 1
+}
+
+fn (t &Transformer) loaded_pointer_body_borrows(decl_id NodeId, param string) bool {
+	fn_node := t.a.node(decl_id)
+	mut names := [param]
+	for i in 0 .. fn_node.children_count {
+		body_id := t.child(fn_node, i)
+		if t.a.node(body_id).kind == .param { continue }
+		if !t.loaded_pointer_use_borrows(body_id, mut names) { return false }
+	}
+	return true
+}
+
+fn (t &Transformer) loaded_pointer_use_borrows(id NodeId, mut names []string) bool {
+	if !t.valid_node_id(id) { return true }
+	node := t.a.node(id)
+	match node.kind {
+		.ident {
+			return node.value !in names
+		}
+		.fn_literal, .lambda_expr, .spawn_expr, .asm_stmt, .sql_expr, .comptime_for {
+			return false
+		}
+		.call {
+			// The callee can keep any of its arguments, a number by its address.
+			for i in 0 .. node.children_count {
+				for name in names {
+					if t.fixed_array_expr_mentions_param(t.child(node, i), name) { return false }
+				}
+			}
+			return true
+		}
+		.selector, .index {
+			if t.projection_root(id) in names {
+				typ := t.fixed_array_borrow_type(id) or { return false }
+				return escape_type_is_scalar_value(typ)
+					&& t.loaded_pointer_projection_borrows(id, mut names)
+			}
+		}
+		.prefix {
+			if node.op == .amp { return !names.any(t.fixed_array_expr_mentions_param(id, it)) }
+		}
+		.decl_assign {
+			if node.children_count == 2 {
+				lhs := t.a.node(t.first_child(node))
+				value_id := t.child(node, 1)
+				if lhs.kind == .ident && names.any(t.fixed_array_loads_param_pointer(value_id, it)) {
+					if lhs.value !in names { names << lhs.value }
+					return true
+				}
+			}
+		}
+		.assign, .selector_assign, .index_assign {
+			for i in 0 .. node.children_count {
+				child_id := t.child(node, i)
+				// A write replaces what the projection holds, and copies nothing out of it. A
+				// compound write can call an overloaded operator, unless it is of a number.
+				if i % 2 == 0 && node.op == .assign && t.projection_root(child_id) in names {
+					if !t.loaded_pointer_projection_borrows(child_id, mut names) { return false }
+					continue
+				}
+				if i % 2 == 0 && node.op != .assign && t.projection_root(child_id) in names {
+					typ := t.fixed_array_borrow_type(child_id) or { return false }
+					if typ is types.Alias || typ is types.Enum { return false }
+				}
+				if !t.loaded_pointer_use_borrows(child_id, mut names) { return false }
+			}
+			return true
+		}
+		else {}
+	}
+	for i in 0 .. node.children_count {
+		if !t.loaded_pointer_use_borrows(t.child(node, i), mut names) { return false }
+	}
+	return true
+}
+
+// projection_root returns the name that `name.a.b[i].c` starts with. It is empty for a bare
+// name and for any other expression.
+fn (t &Transformer) projection_root(id NodeId) string {
+	mut cur := t.fixed_array_unwrap_arg(id)
+	if t.a.node(cur).kind !in [.selector, .index] { return '' }
+	for t.a.node(cur).kind in [.selector, .index] && t.a.node(cur).children_count > 0 {
+		cur = t.fixed_array_unwrap_arg(t.first_child(t.a.node(cur)))
+	}
+	node := t.a.node(cur)
+	return if node.kind == .ident { node.value } else { '' }
+}
+
+// loaded_pointer_projection_borrows checks the parts of `name.a[i].b`: plain fields, elements
+// of arrays and maps.
+fn (t &Transformer) loaded_pointer_projection_borrows(id NodeId, mut names []string) bool {
+	mut cur := t.fixed_array_unwrap_arg(id)
+	for t.a.node(cur).kind in [.selector, .index] {
+		node := t.a.node(cur)
+		if node.children_count == 0 || node.value == 'range' { return false }
+		base_id := t.first_child(node)
+		base_type := types.unalias_type(types.unwrap_all_pointers(t.fixed_array_borrow_type(base_id) or {
+			return false
+		}))
+		if node.kind == .selector {
+			if !t.type_has_plain_field(base_type, node.value) { return false }
+		} else {
+			if t.expr_is_overloaded_index_result(cur) { return false }
+			if base_type !is types.Array && base_type !is types.ArrayFixed && base_type !is types.Map
+				&& base_type !is types.String {
+				return false
+			}
+		}
+		for i in 1 .. node.children_count {
+			if !t.loaded_pointer_use_borrows(t.child(node, i), mut names) { return false }
+		}
+		cur = t.fixed_array_unwrap_arg(base_id)
+	}
+	return true
+}
+
+// type_has_plain_field reports whether `field` is declared by the struct `typ` itself. A field
+// of a union, also of an embedded one, can show a pointer as a number.
+fn (t &Transformer) type_has_plain_field(typ types.Type, field string) bool {
+	if typ is types.Array || typ is types.ArrayFixed || typ is types.Map || typ is types.String {
+		return true
+	}
+	if typ !is types.Struct { return false }
+	mut type_id := typ.source_type_id()
+	if t.type_is_union(type_id) { return false }
+	syntax := flat.source_type_syntax(type_id)
+	if syntax.generic_app_valid() {
+		base_id := syntax.generic_app_base()
+		if t.type_is_union(base_id) { return false }
+		if type_id !in t.tc.structs { type_id = base_id }
+	}
+	return t.tc.structs[type_id].any(it.name == field && !it.is_embed)
+}
+
 fn (mut t Transformer) fixed_array_param_use_borrows(id NodeId, param string, storage_use bool, mut dependencies []BorrowParamRef) bool {
 	if !t.valid_node_id(id) { return true }
 	node := t.a.node(id)
@@ -784,6 +953,11 @@ fn (mut t Transformer) fixed_array_param_use_borrows(id NodeId, param string, st
 		return true
 	}
 	if node.kind in [.fn_literal, .lambda_expr, .spawn_expr] { return false }
+	if node.kind == .decl_assign && node.children_count == 2
+		&& t.a.node(t.first_child(node)).kind == .ident
+		&& t.fixed_array_loads_param_pointer(t.child(node, 1), param) {
+		return t.loaded_pointer_uses_borrow(param)
+	}
 	if node.kind == .call {
 		return t.fixed_array_call_uses_borrow(id, node, param, mut dependencies)
 	}
