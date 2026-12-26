@@ -15690,7 +15690,7 @@ fn (t &Transformer) return_child_target_type(child_index int, total_children int
 	if total_children > 1 && !isnil(t.tc) && t.cur_fn_ret_type != 0 {
 		if items := multi_return_types_from_type(t.tc.parse_type(t.cur_fn_ret_type), total_children) {
 			if child_index >= 0 && child_index < items.len {
-				return items[child_index].source_type_id()
+				return t.type_name_in_cur_module(items[child_index].source_type_id())
 			}
 		}
 	}

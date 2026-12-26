@@ -179,7 +179,7 @@ fn (t &Transformer) fn_value_call_return_type(node Node) ?u32 {
 		}
 	}
 	if fn_type := t.call_callee_fn_type(callee_id) {
-		return t.semantic_type_name(fn_type.return_type)
+		return t.semantic_type_name_in_cur_module(fn_type.return_type)
 	}
 	callee_type_name_id := t.node_type(callee_id)
 
@@ -15426,9 +15426,14 @@ fn (mut t Transformer) validate_specialized_fn_field_call(id NodeId, node Node, 
 // bare, so inside an imported generic specialization a main `Row` is locked to
 // `main.Row` like the expressions' types, or it would name the module's own `Row`.
 fn (t &Transformer) semantic_type_name_in_cur_module(typ types.Type) u32 {
-	name := t.semantic_type_name(typ)
-	if !qualifies_names(t.cur_module) { return name }
-	return t.lock_colliding_main_generic_type_text(name, t.cur_module)
+	return t.type_name_in_cur_module(t.semantic_type_name(typ))
+}
+
+// type_name_in_cur_module spells a type name of the checker for the current module, see
+// semantic_type_name_in_cur_module.
+fn (t &Transformer) type_name_in_cur_module(name_id u32) u32 {
+	if !qualifies_names(t.cur_module) { return name_id }
+	return t.lock_colliding_main_generic_type_text(name_id, t.cur_module)
 }
 
 fn transform_fn_type(typ types.Type) ?types.FnType {
@@ -16229,7 +16234,7 @@ fn (t &Transformer) raw_selector_field_type(id NodeId) ?u32 {
 		// declared type. Keep the checker's concrete substitution in that case.
 		if owner_syntax.generic_app_valid()
 			|| t.is_type_alias_name(t.trim_pointer_type(canonical_id)) {
-			return canonical_id
+			return t.type_name_in_cur_module(canonical_id)
 		}
 		// The declaration's spelling names types through the owner's module, so
 		// another module would rebind a bare `[]Row` to its own (or a first-wins) `Row`.
